@@ -2,7 +2,7 @@
 title: anonymize.py
 description: "Filter for anonymizing and deanonymizing text and files using an external API. The filter can be toggled on/off and configured via valves."
 author: Mathias Gisch
-version: 1.9.3
+version: 1.9.4
 """
 
 import asyncio
@@ -20,7 +20,6 @@ from collections import OrderedDict
 from pydantic import BaseModel, Field
 from typing import Callable, Optional, Dict, List, Any, Tuple
 
-from open_webui.utils.misc import get_last_user_message
 from open_webui.config import UPLOAD_DIR
 
 logger = logging.getLogger(__name__)
@@ -36,12 +35,19 @@ logger = logging.getLogger(__name__)
 # therefore hand PII to the model in clear text even with this filter active.
 #
 # process_tool_result(request, tool_function_name, tool_result, tool_type,
-#                     direct_tool=False, metadata=None, user=None)
+#                     metadata=None, user=None, truncate=True)
 #     -> (tool_result, tool_result_files, tool_result_embeds)
+#
+# Up to 0.13.3 direct_tool=False stood before metadata; truncate came with
+# 0.14.0. The wrapper binds the arguments by name, see _bind_call().
 #
 # It is defined at module level in middleware and called through the module
 # global, so replacing middleware.process_tool_result covers every call site
-# (native and prompt-based function calling, MCP, direct tools).
+# (native and prompt-based function calling, MCP, direct tools). From 0.14.0
+# on two more callers import it at call time and therefore get the wrapper as
+# well: run_program() for each tool a Programmatic Tool Calling script calls
+# (tools/builtin.py, truncate=False), and the MCP server Open WebUI offers to
+# agents on a machine (routers/mcp.py).
 #
 # The wrapper runs AFTER the original: by then dict, list, tuple, HTMLResponse
 # and MCP items are already normalized to a string, so Filter.tool() only ever
@@ -63,7 +69,7 @@ logger = logging.getLogger(__name__)
 
 # Logged when the patch is installed. Open WebUI shows no version anywhere, so
 # this is the only way to tell from a log which source is actually running.
-_VERSION = "1.9.3"
+_VERSION = "1.9.4"
 
 # The oldest Open WebUI this filter is built for. 0.11.2 added the "request"
 # filter hook that Filter.request() lives on; before it, everything Open WebUI
@@ -724,6 +730,50 @@ def _message_text(message: Dict[str, Any]) -> str:
     )
 
     return "\n\n".join(text for text in texts if text)
+
+
+def _last_user_message_text(messages: List[Dict[str, Any]]) -> Optional[str]:
+    """The whole text of the last user message, every text part in order.
+
+    Read here instead of through open_webui.utils.misc.get_last_user_message(),
+    because process_input() replaces the whole content of that message with
+    what comes back from the API — so everything the content holds as text has
+    to go there, not just the part the helper of the running Open WebUI
+    version considers typed by the user:
+
+      * from 0.14.0 on the helper skips the <attached_files> block that
+        add_file_context() puts in front of the message under native function
+        calling — the references the model needs to reach the attached files.
+        Overwriting the content with the masked rest dropped them; and the
+        file names in there are as much PII as the text.
+      * up to 0.13.x it returned only the first text part of a list content,
+        which with attachments is that very block — the typed text never
+        reached the API and was dropped from the message.
+
+    Parts are joined with a blank line. None when there is no user message or
+    it holds no text.
+    """
+
+    for message in reversed(messages):
+        if not isinstance(message, dict) or message.get("role") != "user":
+            continue
+
+        content = message.get("content")
+        if isinstance(content, str):
+            return content or None
+        if isinstance(content, list):
+            texts = [
+                part["text"].strip("\n")
+                for part in content
+                if isinstance(part, dict)
+                and part.get("type") == "text"
+                and isinstance(part.get("text"), str)
+                and part["text"].strip()
+            ]
+            return "\n\n".join(texts) or None
+        return None
+
+    return None
 
 
 def _orphan_placeholders(text: str, known: set) -> List[str]:
@@ -1752,8 +1802,8 @@ class Filter:
             "text_file_anonymization",
             "file_anonymization",
         ]:
-            # Add text content
-            last_message = get_last_user_message(body["messages"])
+            # Add text content — all of it, see _last_user_message_text().
+            last_message = _last_user_message_text(body["messages"])
             if last_message:
                 if content_to_anonymize:  # If we already have file content
                     content_to_anonymize += f"\n\n{last_message}"
