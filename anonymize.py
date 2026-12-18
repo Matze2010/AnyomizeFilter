@@ -2,7 +2,7 @@
 title: anonymize.py
 description: "Filter for anonymizing and deanonymizing text and files using an external API. The filter can be toggled on/off and configured via valves."
 author: Mathias Gisch
-version: 1.9.4
+version: 1.9.5
 """
 
 import asyncio
@@ -69,7 +69,7 @@ logger = logging.getLogger(__name__)
 
 # Logged when the patch is installed. Open WebUI shows no version anywhere, so
 # this is the only way to tell from a log which source is actually running.
-_VERSION = "1.9.4"
+_VERSION = "1.9.5"
 
 # The oldest Open WebUI this filter is built for. 0.11.2 added the "request"
 # filter hook that Filter.request() lives on; before it, everything Open WebUI
@@ -106,9 +106,10 @@ def _function_id_from_module_name(name: str) -> Optional[str]:
         from 0.12.0    f"function_{function_id}_{uuid4().hex}"
 
     The 32 hex digits 0.12.0 appends have to come off again. Taking the rest
-    as the ID would yield one that is never in metadata["filter_ids"], and
-    _filter_enabled() would then report the filter as switched off for every
-    request — every tool result would reach the model in clear text.
+    as the ID would yield one that is never in metadata["filter_ids"] or
+    metadata["enabled_filter_ids"], and _filter_enabled() would then report
+    the filter as switched off for every request — every tool result would
+    reach the model in clear text.
 
     Outside Open WebUI — tests, a direct import — the name does not match and
     the ID stays None.
@@ -119,7 +120,8 @@ def _function_id_from_module_name(name: str) -> Optional[str]:
 
 
 # The function ID this module was imported under, needed to recognize its own
-# entry in metadata["filter_ids"] — see _filter_enabled().
+# entry in metadata["enabled_filter_ids"] / metadata["filter_ids"] — see
+# _filter_enabled().
 _OWN_FUNCTION_ID = _function_id_from_module_name(__name__)
 
 # Shape of a placeholder in the masked text: [[Type-HASH]], e.g.
@@ -858,23 +860,37 @@ def _filter_enabled(metadata: Optional[Dict[str, Any]]) -> bool:
         if getattr(function_module, "toggle", None):
             return filter_id in (enabled_filter_ids or set())
 
+    Up to 0.14.0 enabled_filter_ids was metadata["filter_ids"]. From 0.14.1 on
+    it is metadata["enabled_filter_ids"]: the switches of the composer plus,
+    in a chat with a router model, the default filters (defaultFilterIds) of
+    the model the router chose. With such a router the filter runs although
+    "filter_ids" does not name it — reading only that key passed every tool
+    result through in clear text. Both keys are read; the filter counts as on
+    if either names it.
+
     The tool result never passes through that pipeline — it reaches this module
     through the monkey patch, which is global and knows nothing about the
     request — so the rule has to be applied here a second time.
 
     Fails closed: an unknown own ID, missing metadata, an Open WebUI version
-    without the key or a broken evaluation all count as "on". Anonymizing while
-    switched off is a nuisance; handing PII to the model in clear text is not.
+    without either key or a broken evaluation all count as "on". Anonymizing
+    while switched off is a nuisance; handing PII to the model in clear text is
+    not.
     """
 
     if _OWN_FUNCTION_ID is None:
         return True
 
     try:
-        if not isinstance(metadata, dict) or "filter_ids" not in metadata:
+        keys = [
+            key
+            for key in ("enabled_filter_ids", "filter_ids")
+            if isinstance(metadata, dict) and key in metadata
+        ]
+        if not keys:
             return True
 
-        return _OWN_FUNCTION_ID in (metadata.get("filter_ids") or [])
+        return any(_OWN_FUNCTION_ID in (metadata.get(key) or []) for key in keys)
     except Exception as e:
         logging.warning(f"Anymize could not read the toggle state: {e}")
         return True
@@ -1169,8 +1185,8 @@ class Filter:
         # Declares the filter switchable in the chat. Open WebUI reads the
         # attribute once when it builds the filter pipeline and never writes it
         # back, so it stays True even while the filter is switched off — the
-        # state of the switch is only readable from metadata["filter_ids"], see
-        # _filter_enabled().
+        # state of the switch is only readable from metadata["enabled_filter_ids"]
+        # and metadata["filter_ids"], see _filter_enabled().
         self.toggle = True
         self.valves = self.Valves()
 
