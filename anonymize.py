@@ -2,7 +2,7 @@
 title: anonymize.py
 description: "Filter for anonymizing and deanonymizing text and files using an external API. The filter can be toggled on/off and configured via valves."
 author: Mathias Gisch
-version: 1.9.3
+version: 1.9.5
 """
 
 import asyncio
@@ -20,7 +20,6 @@ from collections import OrderedDict
 from pydantic import BaseModel, Field
 from typing import Callable, Optional, Dict, List, Any, Tuple
 
-from open_webui.utils.misc import get_last_user_message
 from open_webui.config import UPLOAD_DIR
 
 logger = logging.getLogger(__name__)
@@ -36,12 +35,19 @@ logger = logging.getLogger(__name__)
 # therefore hand PII to the model in clear text even with this filter active.
 #
 # process_tool_result(request, tool_function_name, tool_result, tool_type,
-#                     direct_tool=False, metadata=None, user=None)
+#                     metadata=None, user=None, truncate=True)
 #     -> (tool_result, tool_result_files, tool_result_embeds)
+#
+# Up to 0.13.3 direct_tool=False stood before metadata; truncate came with
+# 0.14.0. The wrapper binds the arguments by name, see _bind_call().
 #
 # It is defined at module level in middleware and called through the module
 # global, so replacing middleware.process_tool_result covers every call site
-# (native and prompt-based function calling, MCP, direct tools).
+# (native and prompt-based function calling, MCP, direct tools). From 0.14.0
+# on two more callers import it at call time and therefore get the wrapper as
+# well: run_program() for each tool a Programmatic Tool Calling script calls
+# (tools/builtin.py, truncate=False), and the MCP server Open WebUI offers to
+# agents on a machine (routers/mcp.py).
 #
 # The wrapper runs AFTER the original: by then dict, list, tuple, HTMLResponse
 # and MCP items are already normalized to a string, so Filter.tool() only ever
@@ -63,7 +69,7 @@ logger = logging.getLogger(__name__)
 
 # Logged when the patch is installed. Open WebUI shows no version anywhere, so
 # this is the only way to tell from a log which source is actually running.
-_VERSION = "1.9.3"
+_VERSION = "1.9.5"
 
 # The oldest Open WebUI this filter is built for. 0.11.2 added the "request"
 # filter hook that Filter.request() lives on; before it, everything Open WebUI
@@ -100,9 +106,10 @@ def _function_id_from_module_name(name: str) -> Optional[str]:
         from 0.12.0    f"function_{function_id}_{uuid4().hex}"
 
     The 32 hex digits 0.12.0 appends have to come off again. Taking the rest
-    as the ID would yield one that is never in metadata["filter_ids"], and
-    _filter_enabled() would then report the filter as switched off for every
-    request — every tool result would reach the model in clear text.
+    as the ID would yield one that is never in metadata["filter_ids"] or
+    metadata["enabled_filter_ids"], and _filter_enabled() would then report
+    the filter as switched off for every request — every tool result would
+    reach the model in clear text.
 
     Outside Open WebUI — tests, a direct import — the name does not match and
     the ID stays None.
@@ -113,7 +120,8 @@ def _function_id_from_module_name(name: str) -> Optional[str]:
 
 
 # The function ID this module was imported under, needed to recognize its own
-# entry in metadata["filter_ids"] — see _filter_enabled().
+# entry in metadata["enabled_filter_ids"] / metadata["filter_ids"] — see
+# _filter_enabled().
 _OWN_FUNCTION_ID = _function_id_from_module_name(__name__)
 
 # Shape of a placeholder in the masked text: [[Type-HASH]], e.g.
@@ -726,6 +734,50 @@ def _message_text(message: Dict[str, Any]) -> str:
     return "\n\n".join(text for text in texts if text)
 
 
+def _last_user_message_text(messages: List[Dict[str, Any]]) -> Optional[str]:
+    """The whole text of the last user message, every text part in order.
+
+    Read here instead of through open_webui.utils.misc.get_last_user_message(),
+    because process_input() replaces the whole content of that message with
+    what comes back from the API — so everything the content holds as text has
+    to go there, not just the part the helper of the running Open WebUI
+    version considers typed by the user:
+
+      * from 0.14.0 on the helper skips the <attached_files> block that
+        add_file_context() puts in front of the message under native function
+        calling — the references the model needs to reach the attached files.
+        Overwriting the content with the masked rest dropped them; and the
+        file names in there are as much PII as the text.
+      * up to 0.13.x it returned only the first text part of a list content,
+        which with attachments is that very block — the typed text never
+        reached the API and was dropped from the message.
+
+    Parts are joined with a blank line. None when there is no user message or
+    it holds no text.
+    """
+
+    for message in reversed(messages):
+        if not isinstance(message, dict) or message.get("role") != "user":
+            continue
+
+        content = message.get("content")
+        if isinstance(content, str):
+            return content or None
+        if isinstance(content, list):
+            texts = [
+                part["text"].strip("\n")
+                for part in content
+                if isinstance(part, dict)
+                and part.get("type") == "text"
+                and isinstance(part.get("text"), str)
+                and part["text"].strip()
+            ]
+            return "\n\n".join(texts) or None
+        return None
+
+    return None
+
+
 def _orphan_placeholders(text: str, known: set) -> List[str]:
     """Placeholders in text that no pair can resolve any more.
 
@@ -808,23 +860,37 @@ def _filter_enabled(metadata: Optional[Dict[str, Any]]) -> bool:
         if getattr(function_module, "toggle", None):
             return filter_id in (enabled_filter_ids or set())
 
+    Up to 0.14.0 enabled_filter_ids was metadata["filter_ids"]. From 0.14.1 on
+    it is metadata["enabled_filter_ids"]: the switches of the composer plus,
+    in a chat with a router model, the default filters (defaultFilterIds) of
+    the model the router chose. With such a router the filter runs although
+    "filter_ids" does not name it — reading only that key passed every tool
+    result through in clear text. Both keys are read; the filter counts as on
+    if either names it.
+
     The tool result never passes through that pipeline — it reaches this module
     through the monkey patch, which is global and knows nothing about the
     request — so the rule has to be applied here a second time.
 
     Fails closed: an unknown own ID, missing metadata, an Open WebUI version
-    without the key or a broken evaluation all count as "on". Anonymizing while
-    switched off is a nuisance; handing PII to the model in clear text is not.
+    without either key or a broken evaluation all count as "on". Anonymizing
+    while switched off is a nuisance; handing PII to the model in clear text is
+    not.
     """
 
     if _OWN_FUNCTION_ID is None:
         return True
 
     try:
-        if not isinstance(metadata, dict) or "filter_ids" not in metadata:
+        keys = [
+            key
+            for key in ("enabled_filter_ids", "filter_ids")
+            if isinstance(metadata, dict) and key in metadata
+        ]
+        if not keys:
             return True
 
-        return _OWN_FUNCTION_ID in (metadata.get("filter_ids") or [])
+        return any(_OWN_FUNCTION_ID in (metadata.get(key) or []) for key in keys)
     except Exception as e:
         logging.warning(f"Anymize could not read the toggle state: {e}")
         return True
@@ -1119,8 +1185,8 @@ class Filter:
         # Declares the filter switchable in the chat. Open WebUI reads the
         # attribute once when it builds the filter pipeline and never writes it
         # back, so it stays True even while the filter is switched off — the
-        # state of the switch is only readable from metadata["filter_ids"], see
-        # _filter_enabled().
+        # state of the switch is only readable from metadata["enabled_filter_ids"]
+        # and metadata["filter_ids"], see _filter_enabled().
         self.toggle = True
         self.valves = self.Valves()
 
@@ -1752,8 +1818,8 @@ class Filter:
             "text_file_anonymization",
             "file_anonymization",
         ]:
-            # Add text content
-            last_message = get_last_user_message(body["messages"])
+            # Add text content — all of it, see _last_user_message_text().
+            last_message = _last_user_message_text(body["messages"])
             if last_message:
                 if content_to_anonymize:  # If we already have file content
                     content_to_anonymize += f"\n\n{last_message}"
